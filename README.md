@@ -1,0 +1,3 @@
+# Symphony-DAQ
+
+**Scope & Architecture:** `Symphony-DAQ` is a standalone Python data acquisition and signal analysis harness for verifying console audio hardware and emulators. It ingests standardized capture bundles (`source.wav`, `device.wav`, and `events.csv`) or external loopback recordings, performs preamble-based sample alignment, and evaluates outputs against retail hardware baselines using AES17:2020 metrics (THD+N, SNR, inter-channel crosstalk, frequency/phase response), discontinuity classification, and host clock-drift regression. Results are exported as machine-readable JSON for continuous integration and static HTML reports for visual inspection. Licensed under MIT.
