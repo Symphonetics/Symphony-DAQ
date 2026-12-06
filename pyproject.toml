@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools >= 77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "symphony-daq"
+version = "0.1.0"
+description = "Hardware-verified digital audio acquisition, glitch forensics, and AES17:2020 analysis harness for console architectures."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Will Bonnett", email = "symphonetics@synchronitech.com" },
+]
+dependencies = []
+
+[project.optional-dependencies]
+dsp = ["numpy>=2.0", "scipy>=1.13"]
+
+[project.scripts]
+symphony-daq = "symphony_daq.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
