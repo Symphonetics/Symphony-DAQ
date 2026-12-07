@@ -221,12 +221,14 @@ def cmd_aes17(args: argparse.Namespace) -> int:
         print("  No active channels found above -90 dBFS.")
     for r in dut_res:
         harms = " ".join(f"{k}={v:+.1f}" for k, v in r.harmonics_dbc.items()) or "none"
+        xtalk_s = "    n/a" if r.worst_crosstalk_db is None else f"{r.worst_crosstalk_db:7.2f} dB"
+        spur_s = "none" if r.worst_spur_hz is None else f"@ {r.worst_spur_hz:.1f} Hz"
         print(
             f"  {r.channel:3s}: f0={r.fundamental_hz:9.3f} Hz  RMS={r.fundamental_rms_dbfs:7.2f} dBFS  "
             f"THD+N={r.thdn_db:7.2f} dB  THD={r.thd_db:7.2f} dB  SNR={r.snr_db:6.2f} dB  "
-            f"ENOB={r.enob_bits:5.2f}b  xtalk={r.worst_crosstalk_db:7.2f} dB"
+            f"ENOB={r.enob_bits:5.2f}b  xtalk={xtalk_s}"
         )
-        print(f"       harmonics(dBc): {harms}")
+        print(f"       SFDR={r.sfdr_db:6.2f} dB ({spur_s}) | harmonics(dBc): {harms}")
 
     payload: dict[str, Any] = {
         "dut": dut_bundle.name,
@@ -254,13 +256,15 @@ def cmd_aes17(args: argparse.Namespace) -> int:
                 "delta_rms_db": round(r.fundamental_rms_dbfs - ref.fundamental_rms_dbfs, 3),
                 "delta_thdn_db": round(r.thdn_db - ref.thdn_db, 2),
                 "delta_snr_db": round(r.snr_db - ref.snr_db, 2),
+                "delta_sfdr_db": round(r.sfdr_db - ref.sfdr_db, 2),
                 "delta_enob": round(r.enob_bits - ref.enob_bits, 2),
             }
             deltas.append(row)
             print(
                 f"  {r.channel:3s}: df0={row['delta_f0_hz']:+.4f} Hz  "
                 f"dRMS={row['delta_rms_db']:+.3f} dB  dTHD+N={row['delta_thdn_db']:+.2f} dB  "
-                f"dSNR={row['delta_snr_db']:+.2f} dB  dENOB={row['delta_enob']:+.2f}b"
+                f"dSNR={row['delta_snr_db']:+.2f} dB  dSFDR={row['delta_sfdr_db']:+.2f} dB  "
+                f"dENOB={row['delta_enob']:+.2f}b"
             )
         payload["reference"] = ref_bundle.name
         payload["deltas"] = deltas
@@ -305,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ext.add_argument("--list", action="store_true", help="List directory contents instead of extracting.")
     p_ext.set_defaults(func=cmd_extract_hdd)
 
-    p_aes = sub.add_parser("aes17", help="Run AES17:2020 FFT THD+N, SNR, ENOB, and crosstalk analysis.")
+    p_aes = sub.add_parser("aes17", help="Run AES17:2020 FFT THD+N, SNR, SFDR, ENOB, and crosstalk analysis.")
     p_aes.add_argument("bundle", help="Path to DUT capture bundle directory.")
     p_aes.add_argument("--ref", help="Optional reference bundle directory (e.g., retail Xbox capture) for delta scoring.")
     p_aes.add_argument("--stream", choices=("source", "device"), default="source", help="Which WAV to analyze (default: source).")

@@ -31,7 +31,9 @@ class ChannelAes17:
     snr_db: float
     sinad_db: float
     enob_bits: float
-    worst_crosstalk_db: float
+    sfdr_db: float
+    worst_spur_hz: float | None
+    worst_crosstalk_db: float | None
     crosstalk_by_channel_db: dict[str, float]
     harmonics_dbc: dict[str, float]
 
@@ -60,6 +62,19 @@ def _bh7_window(n: int, np: Any) -> Any:
 
 def _safe_db10(ratio: float) -> float:
     return 10.0 * math.log10(max(ratio, 1e-18))
+
+
+def _parabolic_freq(p: Any, peak_bin: int, df: float) -> float:
+    if 1 <= peak_bin < len(p) - 1 and p[peak_bin - 1] > 0 and p[peak_bin + 1] > 0:
+        y_m = math.log(float(p[peak_bin - 1]))
+        y_0 = math.log(float(p[peak_bin]))
+        y_p = math.log(float(p[peak_bin + 1]))
+        denom = y_m - 2.0 * y_0 + y_p
+        delta = 0.5 * (y_m - y_p) / denom if denom != 0.0 else 0.0
+        delta = max(-0.5, min(0.5, delta))
+    else:
+        delta = 0.0
+    return (peak_bin + delta) * df
 
 
 def analyze_aes17(
@@ -117,17 +132,7 @@ def analyze_aes17(
         if p_band[peak_bin] <= 0.0:
             continue
 
-        # Quadratic interpolation on log-power around peak_bin for sub-bin frequency accuracy
-        if 1 <= peak_bin < len(p) - 1 and p[peak_bin - 1] > 0 and p[peak_bin + 1] > 0:
-            y_m = math.log(float(p[peak_bin - 1]))
-            y_0 = math.log(float(p[peak_bin]))
-            y_p = math.log(float(p[peak_bin + 1]))
-            denom = y_m - 2.0 * y_0 + y_p
-            delta = 0.5 * (y_m - y_p) / denom if denom != 0.0 else 0.0
-            delta = max(-0.5, min(0.5, delta))
-        else:
-            delta = 0.0
-        f0_hz = (peak_bin + delta) * df
+        f0_hz = _parabolic_freq(p, peak_bin, df)
 
         f_lo = max(1, peak_bin - _MAINLOBE_HALF_BINS)
         f_hi = min(len(p), peak_bin + _MAINLOBE_HALF_BINS + 1)
@@ -139,7 +144,7 @@ def analyze_aes17(
         fund_rms_db = _safe_db10(fund_rms_sq)
         fund_peak_db = fund_rms_db + 3.010299956639812
 
-        # Harmonics H2..H10 inside measurement band
+        # Harmonics H2..H20 inside measurement band
         harm_mask = np.zeros(len(p), dtype=bool)
         harmonics_dbc: dict[str, float] = {}
         k = 2
@@ -170,14 +175,32 @@ def analyze_aes17(
         sinad_db = -thdn_db
         enob = (sinad_db - 1.76) / 6.020599913279624
 
-        # Inter-channel crosstalk measured strictly at f0 on all other channels
+        # SFDR: strongest single spur (harmonic or aliased/imaging) anywhere in band outside fundamental
+        p_nonfund = np.where(thdn_mask, p, 0.0)
+        spur_bin = int(np.argmax(p_nonfund))
+        if p_nonfund[spur_bin] > 0.0:
+            s_lo = max(1, spur_bin - _MAINLOBE_HALF_BINS)
+            s_hi = min(len(p), spur_bin + _MAINLOBE_HALF_BINS + 1)
+            spur_mask = np.zeros(len(p), dtype=bool)
+            spur_mask[s_lo:s_hi] = True
+            spur_mask &= thdn_mask
+            p_spur = float(np.sum(p[spur_mask]))
+            sfdr_db = -_safe_db10(p_spur / p_fund) if p_spur > 0 else -_FLOOR_DB
+            worst_spur_hz: float | None = round(_parabolic_freq(p, spur_bin, df), 2)
+        else:
+            sfdr_db = -_FLOOR_DB
+            worst_spur_hz = None
+
+        # Inter-channel crosstalk measured strictly into UNDRIVEN channels at f0
         xtalk: dict[str, float] = {}
         for other_idx, other_name in enumerate(wav.channel_names):
             if other_idx == ch_idx:
                 continue
+            if rms_list[other_idx] > active_thresh_dbfs:
+                continue
             p_other = float(np.sum(spectra[other_idx][fund_mask]))
             xtalk[other_name] = round(_safe_db10(p_other / p_fund) if p_other > 0 else _FLOOR_DB, 2)
-        worst_xtalk = max(xtalk.values()) if xtalk else _FLOOR_DB
+        worst_xtalk: float | None = round(max(xtalk.values()), 2) if xtalk else None
 
         results.append(
             ChannelAes17(
@@ -190,7 +213,9 @@ def analyze_aes17(
                 snr_db=round(snr_db, 2),
                 sinad_db=round(sinad_db, 2),
                 enob_bits=round(enob, 2),
-                worst_crosstalk_db=round(worst_xtalk, 2),
+                sfdr_db=round(sfdr_db, 2),
+                worst_spur_hz=worst_spur_hz,
+                worst_crosstalk_db=worst_xtalk,
                 crosstalk_by_channel_db=xtalk,
                 harmonics_dbc=harmonics_dbc,
             )
