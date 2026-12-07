@@ -60,10 +60,13 @@ def analyze_source_glitches(
 
         if n >= 3:
             for i in range(1, n - 1):
-                a = abs(v[i] - v[i - 1])
+                d_prev = v[i] - v[i - 1]
+                d_next = v[i + 1] - v[i]
+                a = abs(d_prev)
                 if a > step_thresh:
                     hard_steps += 1
-                if a > pop_thresh and abs(v[i + 1] - v[i]) > pop_thresh:
+                # True single-sample impulse/pop reverses direction on both sides
+                if a > pop_thresh and abs(d_next) > pop_thresh and (d_prev * d_next < 0.0):
                     pops += 1
 
             i = 2

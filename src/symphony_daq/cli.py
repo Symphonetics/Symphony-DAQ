@@ -5,6 +5,7 @@ import sys
 from typing import Any
 
 from .bundle import CaptureBundle, load_bundle
+from .fatx import FatxPartition, open_disk_image
 from .glitches import analyze_source_glitches, count_device_zero_dropouts
 from .levels import analyze_levels
 from .report import render_compare_html, render_inspect_html, write_html_report, write_json_report
@@ -178,6 +179,97 @@ def cmd_forensics(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_extract_hdd(args: argparse.Namespace) -> int:
+    with open_disk_image(args.image) as disk:
+        part = FatxPartition(disk, drive=args.partition)
+        if args.list:
+            target = part.resolve(args.path)
+            if target is None or not target.is_dir:
+                print(f"Directory not found: {part.drive}:\\{args.path}", file=sys.stderr)
+                return 1
+            print(f"=== {part.drive}:\\{args.path} ({'FAT32' if part.is_fat32 else 'FAT16'}, cluster={part.bytes_per_cluster}B) ===")
+            for e in part.list_dir(target.first_cluster):
+                kind = "<DIR>" if e.is_dir else f"{e.size:10d} B"
+                print(f"  {kind:>12s}  {e.name}")
+            return 0
+
+        if not args.out:
+            print("Error: --out <dir> is required unless --list is set", file=sys.stderr)
+            return 1
+
+        files = part.extract_tree(args.path, args.out)
+        print(f"Extracted {len(files)} file(s) from {part.drive}:\\{args.path} -> {args.out}")
+        for f in files:
+            print(f"  {f}")
+    return 0
+
+
+def cmd_aes17(args: argparse.Namespace) -> int:
+    from .aes17 import analyze_aes17
+
+    dut_bundle = load_bundle(args.bundle)
+    wav = dut_bundle.device if args.stream == "device" else dut_bundle.source
+    if wav is None:
+        print(f"Error: bundle has no {args.stream}.wav", file=sys.stderr)
+        return 1
+
+    ch_filter = [c.strip() for c in args.channel.split(",")] if args.channel else None
+    dut_res = analyze_aes17(wav, channels=ch_filter, trim_ms=args.trim_ms)
+
+    print(f"=== AES17:2020 Analysis: {dut_bundle.name} ({args.stream}.wav, {wav.duration_s:.2f}s @ {wav.sample_rate} Hz) ===")
+    if not dut_res:
+        print("  No active channels found above -90 dBFS.")
+    for r in dut_res:
+        harms = " ".join(f"{k}={v:+.1f}" for k, v in r.harmonics_dbc.items()) or "none"
+        print(
+            f"  {r.channel:3s}: f0={r.fundamental_hz:9.3f} Hz  RMS={r.fundamental_rms_dbfs:7.2f} dBFS  "
+            f"THD+N={r.thdn_db:7.2f} dB  THD={r.thd_db:7.2f} dB  SNR={r.snr_db:6.2f} dB  "
+            f"ENOB={r.enob_bits:5.2f}b  xtalk={r.worst_crosstalk_db:7.2f} dB"
+        )
+        print(f"       harmonics(dBc): {harms}")
+
+    payload: dict[str, Any] = {
+        "dut": dut_bundle.name,
+        "stream": args.stream,
+        "channels": [r.to_dict() for r in dut_res],
+    }
+
+    if args.ref:
+        ref_bundle = load_bundle(args.ref)
+        ref_wav = ref_bundle.device if args.stream == "device" else ref_bundle.source
+        if ref_wav is None:
+            print(f"Error: reference bundle has no {args.stream}.wav", file=sys.stderr)
+            return 1
+        ref_res = analyze_aes17(ref_wav, channels=ch_filter, trim_ms=args.trim_ms)
+        ref_map = {r.channel: r for r in ref_res}
+        deltas: list[dict[str, Any]] = []
+        print(f"--- Delta vs Reference ({ref_bundle.name}) ---")
+        for r in dut_res:
+            ref = ref_map.get(r.channel)
+            if not ref:
+                continue
+            row = {
+                "channel": r.channel,
+                "delta_f0_hz": round(r.fundamental_hz - ref.fundamental_hz, 4),
+                "delta_rms_db": round(r.fundamental_rms_dbfs - ref.fundamental_rms_dbfs, 3),
+                "delta_thdn_db": round(r.thdn_db - ref.thdn_db, 2),
+                "delta_snr_db": round(r.snr_db - ref.snr_db, 2),
+                "delta_enob": round(r.enob_bits - ref.enob_bits, 2),
+            }
+            deltas.append(row)
+            print(
+                f"  {r.channel:3s}: df0={row['delta_f0_hz']:+.4f} Hz  "
+                f"dRMS={row['delta_rms_db']:+.3f} dB  dTHD+N={row['delta_thdn_db']:+.2f} dB  "
+                f"dSNR={row['delta_snr_db']:+.2f} dB  dENOB={row['delta_enob']:+.2f}b"
+            )
+        payload["reference"] = ref_bundle.name
+        payload["deltas"] = deltas
+
+    if args.json:
+        write_json_report(payload, args.json)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="symphony-daq", description="Symphony-DAQ audio verification toolkit.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -204,6 +296,23 @@ def main(argv: list[str] | None = None) -> int:
     p_for.add_argument("--block-size", type=int, default=32, help="Block stride in samples (default: 32).")
     p_for.add_argument("--max-lag", type=int, default=2048, help="Max backward search lag in samples (default: 2048).")
     p_for.set_defaults(func=cmd_forensics)
+
+    p_ext = sub.add_parser("extract-hdd", help="List or extract files from an Xbox QCOW2 or raw FATX HDD image.")
+    p_ext.add_argument("image", help="Path to Xbox .qcow2 or raw .img/.bin disk image.")
+    p_ext.add_argument("--partition", default="E", help="Xbox FATX partition letter: C, E, X, Y, or Z (default: E).")
+    p_ext.add_argument("--path", default="symphony-probe", help="Path inside partition (default: symphony-probe).")
+    p_ext.add_argument("--out", help="Destination directory on host PC.")
+    p_ext.add_argument("--list", action="store_true", help="List directory contents instead of extracting.")
+    p_ext.set_defaults(func=cmd_extract_hdd)
+
+    p_aes = sub.add_parser("aes17", help="Run AES17:2020 FFT THD+N, SNR, ENOB, and crosstalk analysis.")
+    p_aes.add_argument("bundle", help="Path to DUT capture bundle directory.")
+    p_aes.add_argument("--ref", help="Optional reference bundle directory (e.g., retail Xbox capture) for delta scoring.")
+    p_aes.add_argument("--stream", choices=("source", "device"), default="source", help="Which WAV to analyze (default: source).")
+    p_aes.add_argument("--channel", help="Comma-separated channel names to analyze (default: auto-detect active channels).")
+    p_aes.add_argument("--trim-ms", type=float, default=0.0, help="Trim milliseconds from start and end before FFT.")
+    p_aes.add_argument("--json", help="Write JSON report to path.")
+    p_aes.set_defaults(func=cmd_aes17)
 
     args = parser.parse_args(argv)
     return args.func(args)
